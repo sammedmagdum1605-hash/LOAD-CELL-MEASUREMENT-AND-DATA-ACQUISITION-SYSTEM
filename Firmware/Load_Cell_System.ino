@@ -998,3 +998,487 @@ void zeroTrack(long filtered, double kgRaw)
             tareOffset += delta;
             tareDirty   = true;
           }
+        }
+      }
+    }
+    else { aztCount = 0; aztAcc = 0; }
+  }
+
+  if (tareDirty && (millis() - lastTareSave >= TARE_SAVE_INTERVAL_MS))
+    saveTare();
+}
+
+bool measureLoad(double &net)
+{
+  double m, sd, dr;
+  if (!discardSamples(SETTLE_SAMPLES)) return false;
+  if (!readStats(AVERAGE_SAMPLES, m, sd, dr)) return false;
+
+  net = compSign * (m - (double)tareOffset);
+
+  Serial.print("Net counts = "); Serial.print(net, 0);
+  Serial.print("   noise = "); Serial.print(sd, 1);
+  Serial.print("   drift = "); Serial.println(dr, 1);
+  if (fabs(dr) > 2 * sd + 20)
+    Serial.println("WARNING: load was still settling/moving - result may be inaccurate.");
+  return true;
+}
+
+double consistencyDeviation(float kg, double net)
+{
+  double ref = 0; int cnt = 0;
+  for (int i = 0; i < nPts; i++)
+    if (fabs(pts[i].kg - kg) > 0.001) { ref += (double)pts[i].net / pts[i].kg; cnt++; }
+  if (cnt == 0) return -1;
+  ref /= cnt;
+  return fabs((double)net / kg - ref) / ref * 100.0;
+}
+
+void storePoint(float kg, long net)
+{
+  int idx = -1;
+  for (int i = 0; i < nPts; i++)
+    if (fabs(pts[i].kg - kg) < 0.001) idx = i;
+  if (idx < 0) idx = nPts++;
+  pts[idx].kg  = kg;
+  pts[idx].net = (int32_t)net;
+
+  sortPoints();
+  recompute();
+  savePoints();
+  filterReset();
+}
+
+bool doAddPoint(float kg, bool askIfBad)
+{
+  if (nPts >= MAX_POINTS) { Serial.println("Point table full. Use d<n> or x."); return false; }
+
+  Serial.print("\nMeasuring "); Serial.print(kg, 2);
+  Serial.println(" kg COMPRESSION load ... keep load still (~13 s)");
+
+  double net;
+  if (!measureLoad(net)) return false;
+
+  if (net < 1000)
+  {
+    Serial.println("ERROR: no POSITIVE (compression) change from tare. Check load/wiring.");
+    Serial.println("       Calibration needs a COMPRESSIVE load (cell pushed).");
+    Serial.println("       If you ARE compressing the cell, send v to flip direction.");
+    Serial.println("       Not saved.");
+    return false;
+  }
+
+  Serial.print("counts/kg = "); Serial.println(net / kg, 2);
+  printSanity(net / kg);
+
+  double dev = consistencyDeviation(kg, net);
+  if (dev > 3.0)
+  {
+    Serial.print("WARNING: "); Serial.print(dev, 1);
+    Serial.println(" % different from your other points.");
+    if (askIfBad)
+    {
+      Serial.println("Save it anyway? Send y or n");
+      while (true)
+      {
+        if (Serial.available())
+        {
+          String r = Serial.readStringUntil('\n'); r.trim(); r.toLowerCase();
+          if (r == "y") break;
+          if (r == "n") { Serial.println("Point discarded."); return false; }
+          Serial.println("Send y or n");
+        }
+        delay(10);
+      }
+    }
+  }
+
+  storePoint(kg, (long)net);
+  Serial.println("Point saved.");
+  return true;
+}
+
+void doCheck(float kg)
+{
+  Serial.println("\nChecking... keep load still (~13 s)");
+  double net;
+  if (!measureLoad(net)) return;
+  double shown = countsToKg((long)net);
+  Serial.print("Reads now = "); Serial.print(shown, 2);
+  Serial.println(shown > 0 ? " kg  (compression, +)" : shown < 0 ? " kg  (tension, -)" : " kg");
+  if (kg != 0)
+  {
+    Serial.print("Known = "); Serial.print(kg, 2);
+    Serial.print(" kg   Error = "); Serial.print(shown - kg, 2);
+    Serial.print(" kg  ("); Serial.print((shown - kg) / fabs(kg) * 100.0, 2); Serial.println(" %)");
+    Serial.print("counts/kg for this load = "); Serial.println(net / kg, 2);
+  }
+  Serial.println();
+  filterReset();
+}
+
+// ---------------- Guided calibration ----------------
+String waitLine()
+{
+  while (true)
+  {
+    if (Serial.available())
+    {
+      String s = Serial.readStringUntil('\n');
+      s.trim();
+      return s;
+    }
+    delay(10);
+  }
+}
+
+void guidedCalibration()
+{
+  Serial.println("\n========== GUIDED CALIBRATION (do this ONCE) ==========");
+  Serial.println("Old calibration will be replaced when you save the first point.");
+  Serial.println("Do this with the cell mounted exactly as you will use it");
+  Serial.println("(or on the bench with the same bolts/adapters, then send t on the stand).");
+  Serial.println("Use COMPRESSIVE loads (cell pushed) = positive.");
+  Serial.println("Tension will then read negative automatically.");
+  Serial.println("STEP 1: Remove ALL load (stand EMPTY). Send Enter when ready.");
+  waitLine();
+
+  nPts = 0; manualSlope = 0; recompute();
+  doTare();
+
+  Serial.println("STEP 2: Apply a KNOWN COMPRESSION force along the cell axis, let it settle ~10 s,");
+  Serial.println("        then type its value in kg (e.g. 20) and send.");
+  Serial.println("        Use a heavy weight (ideally 50%+ of what you will measure).");
+  Serial.println("        Repeat with a DIFFERENT weight. Type 'done' to finish.");
+
+  while (true)
+  {
+    Serial.print("\nWeight in kg (or done): ");
+    String s = waitLine();
+    s.toLowerCase();
+
+    if (s == "done")
+    {
+      if (nPts >= 1) break;
+      Serial.println("Need at least 1 point.");
+      continue;
+    }
+    float kg = s.toFloat();
+    if (kg <= 0) { Serial.println("Enter a positive number in kg, e.g. 20"); continue; }
+    doAddPoint(kg, true);
+  }
+
+  Serial.println("\nCalibration finished and SAVED (flash + SD backup).");
+  if (nPts == 1) Serial.println("Tip: a second point at a different weight improves accuracy.");
+  printReport();
+  Serial.println("NEXT: remove the load, stand EMPTY, send t to save the final zero.");
+  Serial.println("Verify with k<kg> using a weight you did not calibrate with.");
+}
+
+void printInfo()
+{
+  Serial.println();
+  Serial.print("Output rate = "); Serial.print(SAMPLE_RATE_SPS);
+  Serial.print(" SPS requested, measured "); Serial.print(measuredSps); Serial.println(" SPS");
+  Serial.print("ADC setting = "); Serial.print(ADC_SPS);
+  Serial.print(" SPS, chop "); Serial.print(CHOP_ENABLE ? "ON" : "OFF");
+  Serial.print(" (about "); Serial.print(ADC_EFF_SPS); Serial.println(" conversions/s)");
+  Serial.print("Serial print every "); Serial.print(SERIAL_PRINT_EVERY);
+  Serial.print(" samples, dashboard every "); Serial.print(STREAM_EVERY); Serial.println(" samples");
+  Serial.print("Tare offset = "); Serial.print(tareOffset);
+  Serial.println(tareValid ? "  (saved)" : "  (NOT SET - send t with stand empty)");
+  Serial.print("Points      = "); Serial.println(nPts);
+  Serial.print("Factor used = "); Serial.print(activeSlope(), 4);
+  Serial.print(" counts/kg  ["); Serial.print(slopeSource()); Serial.println("]");
+  Serial.print("Default (theoretical) = "); Serial.println(defaultSlope, 2);
+  Serial.print("Mode        = "); Serial.println(useInterp ? "interpolation" : "straight-line fit");
+  Serial.print("Direction   = "); Serial.print(compSign);
+  Serial.println(compSign < 0 ? "  (raw counts DEcrease on compression)" : "  (raw counts INcrease on compression)");
+  Serial.println("Convention  = COMPRESSION = positive (+), TENSION = negative (-)  [send e to verify]");
+  Serial.print("Zero track  = "); Serial.println(aztOn ? "ON" : "OFF");
+  Serial.print("SD card     = "); Serial.println(sdOK ? "OK" : "not available");
+  Serial.print("Cal backup  = ");
+  Serial.println((sdOK && SD.exists(CAL_BACKUP_FILE)) ? "present on SD (/cal.txt)" : "none");
+  Serial.print("Recording   = "); Serial.println(logging ? logName : String("OFF"));
+  Serial.print("WiFi        = ");
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    Serial.print("connected, ESP32 IP "); Serial.print(WiFi.localIP());
+    Serial.print(", RSSI "); Serial.print(WiFi.RSSI()); Serial.println(" dBm");
+  }
+  else Serial.println("NOT connected");
+  Serial.print("Streaming   = "); Serial.println(netEnabled ? "ON" : "OFF");
+  Serial.print("Serial out  = ");
+  Serial.println(serialMode == 0 ? "readable only (Serial Monitor)" :
+                 serialMode == 1 ? "dashboard CSV only" : "readable + dashboard CSV");
+  Serial.print("Output      = ");
+  Serial.print(STREAM_SERIAL ? "USB serial CSV " : "");
+  if (STREAM_WIFI) { Serial.print("WiFi TCP -> "); Serial.print(SERVER_IP); Serial.print(":"); Serial.print(SERVER_PORT); }
+  Serial.println();
+  if (STREAM_WIFI) { Serial.print("TCP sent OK / fail = "); Serial.print(sentOK); Serial.print(" / "); Serial.println(sentFail); }
+  Serial.print("MODE0 = 0x"); Serial.print(readRegister(REG_MODE0), HEX);
+  Serial.print("  MODE2 = 0x"); Serial.println(readRegister(REG_MODE2), HEX);
+  Serial.println();
+}
+
+// ---------------- Serial commands ----------------
+void handleSerial()
+{
+  if (!Serial.available()) return;
+
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  if (line.length() == 0) return;
+
+  char  cmd = line.charAt(0);
+  float val = line.substring(1).toFloat();
+
+  if      (cmd == 'c') guidedCalibration();
+  else if (cmd == 'e') directionCheck();
+  else if (cmd == 't') doTare();
+  else if (cmd == 'z') zeroCheck();
+  else if (cmd == 'g')
+  {
+    aztOn = !aztOn; aztCount = 0; aztAcc = 0;
+    Serial.print("Zero tracking: "); Serial.println(aztOn ? "ON" : "OFF");
+  }
+  else if (cmd == 'v')
+  {
+    compSign = -compSign;
+    nPts = 0; manualSlope = 0; recompute(); savePoints(); filterReset();
+    Serial.print("Direction flipped. Sign = "); Serial.println(compSign);
+    Serial.println("Calibration points cleared (they depended on direction). Send c to recalibrate.");
+    Serial.println("Remember: COMPRESSION must read POSITIVE. Check with e.");
+  }
+  else if (cmd == 'a')
+  {
+    if (val <= 0) Serial.println("Enter load in kg after a, e.g. a20");
+    else { if (doAddPoint(val, false)) printReport(); }
+  }
+  else if (cmd == 'k') doCheck(val);
+  else if (cmd == 's')
+  {
+    if (val <= 0) Serial.println("Enter factor in counts/kg, e.g. s135000");
+    else
+    {
+      manualSlope = val; nPts = 0; recompute(); savePoints();
+      Serial.print("Manual factor = "); Serial.print(manualSlope, 2);
+      Serial.println(" counts/kg (points cleared)");
+      printSanity(manualSlope);
+    }
+  }
+  else if (cmd == 'l') printReport();
+  else if (cmd == 'd')
+  {
+    int n = (int)val;
+    if (n < 1 || n > nPts) Serial.println("Invalid point number. Use l to list.");
+    else
+    {
+      for (int i = n - 1; i < nPts - 1; i++) pts[i] = pts[i + 1];
+      nPts--; recompute(); savePoints();
+      Serial.println("Point deleted.");
+      printReport();
+    }
+  }
+  else if (cmd == 'x')
+  {
+    nPts = 0; manualSlope = 0; recompute(); savePoints();
+    Serial.println("All calibration cleared.");
+  }
+  else if (cmd == 'i')
+  {
+    useInterp = !useInterp; savePoints();
+    Serial.print("Mode: ");
+    Serial.println(useInterp ? "interpolation" : "straight-line fit");
+  }
+  else if (cmd == 'p') printInfo();
+  else if (cmd == 'r')
+  {
+    if (logging) stopLogging();
+    else startLogging();
+  }
+  else if (cmd == 'w') dumpLastLog();
+  else if (cmd == 'f') listFiles();
+  else if (cmd == 'm')
+  {
+#if !STREAM_SERIAL
+    Serial.println("m: only used when STREAM_SERIAL = 1 (USB mode).");
+#else
+    serialMode = (serialMode + 1) % 3;
+    Serial.print("Serial output: ");
+    Serial.println(serialMode == 0 ? "readable only (Serial Monitor)" :
+                   serialMode == 1 ? "dashboard CSV only" : "readable + dashboard CSV");
+    if (serialMode != 0) { Serial.println(CSV_HEADER); lastHeaderMs = millis(); }
+#endif
+  }
+  else if (cmd == 'n')
+  {
+    netEnabled = !netEnabled;
+    retryAtMs = 0;
+    Serial.print("Live streaming: "); Serial.println(netEnabled ? "ON" : "OFF");
+  }
+}
+
+// ---------------- Setup ----------------
+void setup()
+{
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println("\n====================================");
+  Serial.println(" ADS1262  2 TON LOAD CELL + SD + WIFI");
+  Serial.println("====================================");
+  Serial.print("Requested rate: "); Serial.print(SAMPLE_RATE_SPS);
+  Serial.print(" SPS   (ADC runs at "); Serial.print(ADC_SPS); Serial.println(" SPS)");
+  Serial.println("Sign convention: COMPRESSION = +   TENSION = -");
+
+  computeDefaultSlope();
+
+  prefs.begin("loadcell", false);
+  loadPoints();
+
+  pinMode(ADS_CS, OUTPUT);
+  pinMode(ADS_RESET, OUTPUT);
+  pinMode(ADS_START, OUTPUT);
+  pinMode(ADS_DRDY, INPUT);
+
+  digitalWrite(ADS_CS, HIGH);
+  digitalWrite(ADS_START, LOW);
+  digitalWrite(ADS_RESET, HIGH);
+
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, ADS_CS);
+
+  digitalWrite(ADS_RESET, LOW);  delay(10);
+  digitalWrite(ADS_RESET, HIGH); delay(100);
+
+  Serial.print("ID register: 0x");
+  Serial.println(readRegister(REG_ID), HEX);
+
+  writeRegister(REG_INTERFACE, 0x00);
+  writeRegister(REG_INPMUX, 0x01);       // AIN0 / AIN1
+  sendCommand(CMD_STOP1);
+  writeRegister(REG_MODE0, MODE0_VALUE);
+  writeRegister(REG_MODE2, MODE2_VALUE);
+
+  sendCommand(CMD_SFOCAL1);              // self offset calibration
+  delay(3000);
+
+  sendCommand(CMD_START1);
+  delay(1500);
+
+  initSD();
+
+  if (sdOK)
+  {
+    if (nPts == 0 && manualSlope <= 0) calRestoreFromSD();
+    else calBackupSave();
+  }
+
+#if STREAM_WIFI
+  connectWiFi(10000);
+#endif
+
+#if NET_AUTOSTART
+  netEnabled = true;
+#endif
+
+#if STREAM_WIFI
+  if (netEnabled) { tcpEnsure(); delay(500); }
+#endif
+
+  Serial.println("Make sure the stand/cell is EMPTY now...");
+  bootZero();
+
+  printInfo();
+  printReport();
+
+  timeZeroUs  = micros();
+  sampleNo    = 0;
+  nextOutUs   = micros() + OUTPUT_PERIOD_US;
+  accSum      = 0;
+  accCount    = 0;
+  rateStartMs = millis();
+
+#if SD_AUTOSTART
+  if (sdOK) startLogging();
+#endif
+
+  Serial.println("Commands: c | e (direction check) | t | z | g | v | a<kg> | k<kg> | s<factor> | l | d<n> | x | i | p | r (SD rec) | w (print log) | f (files) | n (live stream) | m (serial output mode)\n");
+
+#if STREAM_SERIAL
+  if (serialMode != 0)
+  {
+    Serial.println(CSV_HEADER);
+    lastHeaderMs = millis();
+  }
+#endif
+}
+
+// ---------------- Loop ----------------
+void loop()
+{
+  handleSerial();
+  wifiMaintain();
+
+  if (waitForDRDY(1000))
+  {
+    accSum += (double)readADC1();
+    accCount++;
+
+    unsigned long nowUs = micros();
+    if ((long)(nowUs - nextOutUs) >= 0 && accCount > 0)
+    {
+      nextOutUs += OUTPUT_PERIOD_US;
+      if ((long)(nowUs - nextOutUs) > (long)OUTPUT_PERIOD_US) nextOutUs = nowUs + OUTPUT_PERIOD_US;
+
+      long raw = (long)llround(accSum / accCount);
+      accSum   = 0;
+      accCount = 0;
+      sampleNo++;
+
+      rateCount++;
+      if (millis() - rateStartMs >= 1000)
+      {
+        measuredSps = rateCount;
+        rateCount   = 0;
+        rateStartMs = millis();
+      }
+
+      long filtered = filterUpdate(raw);
+      long net      = compSign * (filtered - tareOffset);   // + = compression, - = tension
+
+      double kgRaw = countsToKg(net);
+      zeroTrack(filtered, kgRaw);
+
+      double kg = round(kgRaw / DISPLAY_RES_KG) * DISPLAY_RES_KG;
+      if (fabs(kg) < ZERO_DEADBAND_KG) kg = 0;
+      if (kg == 0) kg = 0;                  // avoid "-0.00"
+      double newton = kg * GRAVITY;
+
+      if ((!STREAM_SERIAL || serialMode == 0 || serialMode == 2) &&
+          (sampleNo % SERIAL_PRINT_EVERY == 0))
+      {
+        Serial.print("No = ");             Serial.print(sampleNo);
+        Serial.print("   T(s) = ");        Serial.print((nowUs - timeZeroUs) / 1000000.0, 3);
+        Serial.print("   RAW = ");         Serial.print(raw);
+        Serial.print("   NET = ");         Serial.print(net);
+        Serial.print("   WEIGHT(kg) = ");  Serial.print(kg, 2);
+        Serial.print("   FORCE(N) = ");    Serial.print(newton, 2);
+        Serial.println(kg > 0 ? "   [COMPRESSION +]" : kg < 0 ? "   [TENSION -]" : "   [ZERO]");
+      }
+
+      logSample(sampleNo, nowUs, raw, net, kg, newton);
+
+      if (sampleNo % STREAM_EVERY == 0)
+        streamSample(newton, kg);
+    }
+  }
+  else
+  {
+    Serial.println("ERROR: DRDY timeout.");
+    delay(1000);
+  }
+}
